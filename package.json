@@ -31,7 +31,7 @@
     "prepare": "vp config"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "vite-plus": "catalog:"
   },
