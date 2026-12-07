@@ -1,131 +1,81 @@
-import { spawn } from "node:child_process";
-import { relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { GitHistoryError } from "./errors.js";
+import { forEachNulToken, gitText } from "./git.js";
+import { readHistory, type StoredUpdate } from "./history.js";
+
+export { GitHistoryError, type GitHistoryErrorCode } from "./errors.js";
 
 export interface GitHistoryOptions {
-  cwd?: string;
-  allowShallow?: boolean;
+  /** Directory inside the repository. Defaults to `process.cwd()`. */
+  readonly cwd?: string;
+  /** Allow a shallow clone. Dates then point at the shallow boundary commit. */
+  readonly allowShallow?: boolean;
 }
 
 export interface LastUpdatedInfo {
-  date: Date;
-  timestamp: number;
-  author: string;
-  hash: string;
+  readonly date: Date;
+  readonly timestamp: number;
+  readonly author: string;
+  readonly hash: string;
 }
 
 export interface GitHistory {
+  /** The newest commit that touched the file, or `null` if it has no history at HEAD. */
   get(filePath: string): Promise<LastUpdatedInfo | null>;
+  /** Every file at HEAD that has history, keyed by its path relative to the repository root. */
   getAll(): Promise<Map<string, LastUpdatedInfo>>;
-  /** @alias get */
+  /** Alias of `get`. */
   getLastUpdatedInfo(filePath: string): Promise<LastUpdatedInfo | null>;
 }
 
 interface Repository {
-  root: string;
-  trackedFiles: Set<string>;
-  hasCommits: boolean;
+  readonly root: string;
+  /** Paths of the files in the HEAD tree, with `/` separators. */
+  readonly files: ReadonlySet<string>;
 }
 
-interface StoredUpdate {
-  timestamp: number;
-  author: string;
-  hash: string;
-}
-
-type LogPhase = "hash" | "timestamp" | "author" | "status" | "path";
-
-const HASH_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
-const STATUS_PATTERN = /^[ACDMRTUXB]\d*$/;
-const MAX_STDERR_LENGTH = 8 * 1024;
-const STOP_STREAM = Symbol("STOP_STREAM");
-
-export function createGitHistory(options: GitHistoryOptions = {}): GitHistory {
-  const cwd = resolve(options.cwd ?? process.cwd());
-  let repositoryPromise: Promise<Repository> | undefined;
-  let historyPromise: Promise<Map<string, StoredUpdate>> | undefined;
-
-  function getRepository(): Promise<Repository> {
-    return (repositoryPromise ??= (async () => {
-      const revOut = removeTrailingNewline(
-        await gitText(cwd, ["rev-parse", "--show-toplevel", "--is-shallow-repository"]),
-      );
-      const newlineIdx = revOut.lastIndexOf("\n");
-      const root = resolve(removeTrailingNewline(revOut.slice(0, newlineIdx)));
-      const isShallow = revOut.slice(newlineIdx + 1).trim();
-
-      if (isShallow === "true" && !options.allowShallow) {
-        throw new Error(
-          "Shallow git checkout: last-updated dates would be wrong for every file. " +
-            "Fetch the full history first (git fetch --unshallow, or fetch-depth: 0 in CI).",
-        );
-      }
-
-      const trackedFiles = new Set<string>();
-      await forEachNulToken(root, ["ls-files", "-z"], (file) => {
-        trackedFiles.add(file);
-      });
-
-      return { root, trackedFiles, hasCommits: await hasCommits(root) };
-    })().catch((err) => {
-      repositoryPromise = undefined;
-      throw err;
+/** Runs `load` once and caches the result. A failure is not cached. */
+function lazy<T>(load: () => Promise<T>): () => Promise<T> {
+  let promise: Promise<T> | undefined;
+  return () =>
+    (promise ??= load().catch((error: unknown) => {
+      promise = undefined;
+      throw error;
     }));
-  }
-
-  function getHistoryMap(repository: Repository): Promise<Map<string, StoredUpdate>> {
-    if (!repository.hasCommits || repository.trackedFiles.size === 0) {
-      return Promise.resolve(new Map());
-    }
-    return (historyPromise ??= readHistory(repository.root, repository.trackedFiles).catch(
-      (err) => {
-        historyPromise = undefined;
-        throw err;
-      },
-    ));
-  }
-
-  async function get(filePath: string): Promise<LastUpdatedInfo | null> {
-    if (typeof filePath !== "string" || filePath.length === 0 || filePath.includes("\0")) {
-      throw new TypeError("filePath must be a non-empty path string");
-    }
-    const repository = await getRepository();
-    const rel = relative(repository.root, resolve(cwd, filePath));
-    const gitPath = sep === "/" ? rel : rel.split(sep).join("/");
-    if (!repository.trackedFiles.has(gitPath)) {
-      return null;
-    }
-    const update = (await getHistoryMap(repository)).get(gitPath);
-    return update ? toInfo(update) : null;
-  }
-
-  async function getAll(): Promise<Map<string, LastUpdatedInfo>> {
-    const repository = await getRepository();
-    const updates = await getHistoryMap(repository);
-    const result = new Map<string, LastUpdatedInfo>();
-    for (const [path, update] of updates) {
-      result.set(path, toInfo(update));
-    }
-    return result;
-  }
-
-  return {
-    get,
-    getAll,
-    getLastUpdatedInfo: get,
-  };
 }
 
-export async function getLastModified(
-  filePath: string,
-  options?: GitHistoryOptions,
-): Promise<LastUpdatedInfo | null> {
-  return createGitHistory(options).get(filePath);
+async function realpathOr(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return path;
+  }
 }
 
-export async function getLastModifiedMap(
-  options?: GitHistoryOptions,
-): Promise<Map<string, LastUpdatedInfo>> {
-  return createGitHistory(options).getAll();
+function stripTrailingNewline(value: string): string {
+  if (value.endsWith("\r\n")) return value.slice(0, -2);
+  if (value.endsWith("\n")) return value.slice(0, -1);
+  return value;
+}
+
+async function headExists(root: string): Promise<boolean> {
+  try {
+    await gitText(root, ["rev-parse", "--verify", "-q", "HEAD"]);
+    return true;
+  } catch (error) {
+    // An unborn HEAD exits with 1. Anything else is a real failure.
+    if (error instanceof GitHistoryError && error.code === "GIT_FAILED") return false;
+    throw error;
+  }
+}
+
+async function listFilesAtHead(root: string): Promise<Set<string>> {
+  const files = new Set<string>();
+  await forEachNulToken(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"], (file) => {
+    files.add(file);
+  });
+  return files;
 }
 
 function toInfo(update: StoredUpdate): LastUpdatedInfo {
@@ -137,208 +87,88 @@ function toInfo(update: StoredUpdate): LastUpdatedInfo {
   };
 }
 
-async function readHistory(
-  root: string,
-  trackedFiles: ReadonlySet<string>,
-): Promise<Map<string, StoredUpdate>> {
-  const updates = new Map<string, StoredUpdate>();
-  const targetCount = trackedFiles.size;
-  let phase: LogPhase = "hash";
-  let currentHash = "";
-  let timestamp = 0;
-  let currentUpdate: StoredUpdate | undefined;
+/**
+ * Creates a reader for "last updated" data. The repository and the history are
+ * read once, on first use, and cached for the lifetime of the object.
+ */
+export function createGitHistory(options: GitHistoryOptions = {}): GitHistory {
+  const cwd = resolve(options.cwd ?? process.cwd());
 
-  await forEachNulToken(
-    root,
-    [
-      "log",
-      "--no-show-signature",
-      "--root",
-      "--date-order",
-      "-m",
-      "--no-renames",
-      "--name-status",
-      "-z",
-      "--encoding=UTF-8",
-      "--format=%H%x00%at%x00%an",
-    ],
-    (token) => {
-      switch (phase) {
-        case "hash": {
-          const hash = stripProtocolLineBreaks(token);
-          if (!hash) return;
-          if (!HASH_PATTERN.test(hash)) {
-            throw new Error("Unexpected output from git log");
-          }
-          currentHash = hash;
-          phase = "timestamp";
-          return;
-        }
-        case "timestamp": {
-          const value = stripProtocolLineBreaks(token);
-          if (!/^-?\d+$/.test(value)) {
-            throw new Error("Unexpected commit timestamp from git log");
-          }
-          const seconds = Number(value);
-          timestamp = seconds * 1000;
-          if (
-            !Number.isSafeInteger(seconds) ||
-            !Number.isFinite(timestamp) ||
-            Math.abs(timestamp) > 8_640_000_000_000_000
-          ) {
-            throw new Error("Commit timestamp is outside the supported range");
-          }
-          phase = "author";
-          return;
-        }
-        case "author":
-          currentUpdate = {
-            hash: currentHash,
-            timestamp,
-            author: token.replace(/[\r\n]+$/, ""),
-          };
-          phase = "status";
-          return;
-        case "status": {
-          const status = stripProtocolLineBreaks(token);
-          if (!status) return;
-          if (HASH_PATTERN.test(status)) {
-            currentHash = status;
-            currentUpdate = undefined;
-            phase = "timestamp";
-            return;
-          }
-          if (!STATUS_PATTERN.test(status)) {
-            throw new Error("Unexpected file status from git log");
-          }
-          phase = "path";
-          return;
-        }
-        case "path":
-          if (currentUpdate && trackedFiles.has(token) && !updates.has(token)) {
-            updates.set(token, currentUpdate);
-            if (updates.size === targetCount) {
-              return STOP_STREAM;
-            }
-          }
-          phase = "status";
-      }
-    },
-  );
-  return updates;
-}
-
-async function hasCommits(cwd: string): Promise<boolean> {
-  try {
-    await gitText(cwd, ["rev-parse", "--verify", "-q", "HEAD"]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function gitText(cwd: string, args: string[]): Promise<string> {
-  const chunks: Buffer[] = [];
-  await runGit(cwd, args, (chunk) => {
-    chunks.push(chunk);
-  });
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-async function forEachNulToken(
-  cwd: string,
-  args: string[],
-  onToken: (token: string) => void | typeof STOP_STREAM,
-): Promise<void> {
-  let pending: Buffer = Buffer.alloc(0);
-  let stopped = false;
-
-  await runGit(cwd, args, (chunk) => {
-    const input = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-    let start = 0;
-    while (true) {
-      const end = input.indexOf(0, start);
-      if (end === -1) break;
-      if (onToken(input.toString("utf8", start, end)) === STOP_STREAM) {
-        stopped = true;
-        return STOP_STREAM;
-      }
-      start = end + 1;
+  const loadRepository = lazy(async (): Promise<Repository> => {
+    const output = await gitText(await realpathOr(cwd), [
+      "rev-parse",
+      "--show-toplevel",
+      "--is-shallow-repository",
+    ]);
+    const text = stripTrailingNewline(output);
+    const split = text.lastIndexOf("\n");
+    if (split === -1) {
+      throw new GitHistoryError("UNEXPECTED_OUTPUT", "Unexpected output from git rev-parse");
     }
-    pending = start < input.length ? Buffer.from(input.subarray(start)) : Buffer.alloc(0);
+    const root = resolve(text.slice(0, split).replace(/\r$/, ""));
+
+    if (text.slice(split + 1).trim() === "true" && options.allowShallow !== true) {
+      throw new GitHistoryError(
+        "SHALLOW_CLONE",
+        "Shallow git checkout: last-updated dates would be wrong for every file. " +
+          "Fetch the full history first (git fetch --unshallow, or fetch-depth: 0 in CI).",
+      );
+    }
+
+    const files = (await headExists(root)) ? await listFilesAtHead(root) : new Set<string>();
+    return { root, files };
   });
 
-  if (!stopped && pending.length) {
-    onToken(pending.toString("utf8"));
-  }
-}
-
-async function runGit(
-  cwd: string,
-  args: string[],
-  onChunk: (chunk: Buffer) => void | typeof STOP_STREAM,
-): Promise<void> {
-  const child = spawn("git", args, {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  let spawnError: Error | undefined;
-  let stoppedEarly = false;
-
-  child.stderr.on("data", (chunk: Buffer) => {
-    if (stderr.length < MAX_STDERR_LENGTH) {
-      stderr += chunk.toString("utf8").slice(0, MAX_STDERR_LENGTH - stderr.length);
-    }
+  const loadHistory = lazy(async (): Promise<Map<string, StoredUpdate>> => {
+    const { root, files } = await loadRepository();
+    return files.size === 0 ? new Map<string, StoredUpdate>() : readHistory(root, files);
   });
 
-  const closed = new Promise<void>((resolveClosed) => {
-    child.once("error", (error) => {
-      spawnError = error;
-    });
-    child.once("close", () => resolveClosed());
-  });
+  async function get(filePath: string): Promise<LastUpdatedInfo | null> {
+    // The type says string, but JavaScript callers can pass anything.
+    if (typeof filePath !== "string" || filePath === "" || filePath.includes("\0")) {
+      throw new TypeError("filePath must be a non-empty path string");
+    }
+    const { root, files } = await loadRepository();
 
-  try {
-    for await (const chunk of child.stdout) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (onChunk(buf) === STOP_STREAM) {
-        stoppedEarly = true;
-        child.kill();
-        break;
-      }
-    }
-  } catch (error) {
-    child.kill();
-    await closed;
-    if (spawnError) {
-      throw new Error(`Unable to start git: ${spawnError.message}`);
-    }
-    if (!stoppedEarly) {
-      throw error;
-    }
+    // Git reports real paths. Resolve symlinks in the directory, but not in the
+    // file itself: git tracks a symlink, not what it points to.
+    const absolute = resolve(cwd, filePath);
+    const directory = await realpathOr(dirname(absolute));
+    const relativePath = relative(root, join(directory, basename(absolute)));
+    const gitPath = sep === "/" ? relativePath : relativePath.split(sep).join("/");
+
+    if (!files.has(gitPath)) return null;
+    const update = (await loadHistory()).get(gitPath);
+    return update === undefined ? null : toInfo(update);
   }
 
-  await closed;
-  if (spawnError) {
-    throw new Error(`Unable to start git: ${spawnError.message}`);
+  async function getAll(): Promise<Map<string, LastUpdatedInfo>> {
+    const result = new Map<string, LastUpdatedInfo>();
+    for (const [path, update] of await loadHistory()) {
+      result.set(path, toInfo(update));
+    }
+    return result;
   }
-  if (!stoppedEarly && child.exitCode !== 0) {
-    const detail = stderr.trim();
-    const status =
-      child.exitCode === null
-        ? `signal ${child.signalCode ?? "unknown"}`
-        : `exit code ${child.exitCode}`;
-    throw new Error(`git ${args[0]} failed (${status})${detail ? `: ${detail}` : ""}`);
-  }
+
+  return { get, getAll, getLastUpdatedInfo: get };
 }
 
-function removeTrailingNewline(value: string): string {
-  if (value.endsWith("\r\n")) return value.slice(0, -2);
-  if (value.endsWith("\n")) return value.slice(0, -1);
-  return value;
+/**
+ * One-shot helper. It reads the history until every file at HEAD is found, so
+ * a file that never changed makes this walk the whole history. To look up many
+ * files, create one `createGitHistory` and reuse it.
+ */
+export async function getLastModified(
+  filePath: string,
+  options?: GitHistoryOptions,
+): Promise<LastUpdatedInfo | null> {
+  return createGitHistory(options).get(filePath);
 }
 
-function stripProtocolLineBreaks(value: string): string {
-  return value.replace(/^[\r\n]+|[\r\n]+$/g, "");
+/** One-shot version of `getAll`. */
+export async function getLastModifiedMap(
+  options?: GitHistoryOptions,
+): Promise<Map<string, LastUpdatedInfo>> {
+  return createGitHistory(options).getAll();
 }
