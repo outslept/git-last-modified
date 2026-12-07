@@ -69,18 +69,18 @@ Creates a cached instance:
 
 ### `LastUpdatedInfo`
 
-| Field       | Type     | Description                                    |
-| :---------- | :------- | :--------------------------------------------- |
-| `date`      | `Date`   | Author date of the commit.                     |
-| `timestamp` | `number` | The same moment in milliseconds since epoch.   |
-| `author`    | `string` | Author name (not the email).                   |
-| `hash`      | `string` | Full commit hash (40 or 64 hex digits).        |
+| Field       | Type     | Description                                  |
+| :---------- | :------- | :------------------------------------------- |
+| `date`      | `Date`   | Author date of the commit.                   |
+| `timestamp` | `number` | The same moment in milliseconds since epoch. |
+| `author`    | `string` | Author name (not the email).                 |
+| `hash`      | `string` | Full commit hash (40 or 64 hex digits).      |
 
 ### `GitHistoryOptions`
 
-| Option         | Type      | Default         | Description                                                                         |
-| :------------- | :-------- | :-------------- | :---------------------------------------------------------------------------------- |
-| `cwd`          | `string`  | `process.cwd()` | Working directory inside the target Git repository.                                 |
+| Option         | Type      | Default         | Description                                                                           |
+| :------------- | :-------- | :-------------- | :------------------------------------------------------------------------------------ |
+| `cwd`          | `string`  | `process.cwd()` | Working directory inside the target Git repository.                                   |
 | `allowShallow` | `boolean` | `false`         | Allow shallow clones. Results may be wrong for files older than the shallow boundary. |
 
 ## Semantics
@@ -110,12 +110,12 @@ Pass `allowShallow: true` only if approximate dates are acceptable.
 
 Failures are reported as `GitHistoryError` with a `code` and, where available, the original error as `cause`.
 
-| Code                | When                                                                       |
-| :------------------ | :------------------------------------------------------------------------- |
-| `SPAWN_FAILED`      | `git` could not be started: it is not installed, or `cwd` does not exist.  |
-| `GIT_FAILED`        | `git` exited with a non-zero status, for example outside a repository.     |
-| `SHALLOW_CLONE`     | The repository is shallow and `allowShallow` is not set.                   |
-| `UNEXPECTED_OUTPUT` | The output of `git log` did not match the expected format.                 |
+| Code                | When                                                                      |
+| :------------------ | :------------------------------------------------------------------------ |
+| `SPAWN_FAILED`      | `git` could not be started: it is not installed, or `cwd` does not exist. |
+| `GIT_FAILED`        | `git` exited with a non-zero status, for example outside a repository.    |
+| `SHALLOW_CLONE`     | The repository is shallow and `allowShallow` is not set.                  |
+| `UNEXPECTED_OUTPUT` | The output of `git log` did not match the expected format.                |
 
 A repository without commits is not an error: lookups return `null` and the map is empty.
 
