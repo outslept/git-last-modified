@@ -1,15 +1,15 @@
 {
-  "name": "git-last-modified",
+  "name": "git-mtime",
   "version": "0.0.0",
   "description": "Get the last committed author and date for files in a Git repository",
-  "homepage": "https://github.com/outslept/git-last-modified#readme",
+  "homepage": "https://github.com/outslept/git-mtime#readme",
   "bugs": {
-    "url": "https://github.com/outslept/git-last-modified/issues"
+    "url": "https://github.com/outslept/git-mtime/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/outslept/git-last-modified.git"
+    "url": "git+https://github.com/outslept/git-mtime.git"
   },
   "files": [
     "dist"
