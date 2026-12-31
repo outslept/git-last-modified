@@ -1,5 +1,9 @@
+/**
+ * Git process helpers: run a command, collect its text, and split its NUL-
+ * terminated output.
+ * @see https://git-scm.com/docs/git
+ */
 import { spawn } from "node:child_process";
-import { GitHistoryError } from "./errors.js";
 
 const MAX_STDERR_BYTES = 8 * 1024;
 
@@ -8,6 +12,23 @@ export const STOP = Symbol("STOP");
 
 /** What a chunk or token handler may return. */
 export type Visit = void | typeof STOP;
+
+export type GitHistoryErrorCode =
+  | "SPAWN_FAILED"
+  | "GIT_FAILED"
+  | "SHALLOW_CLONE"
+  | "UNEXPECTED_OUTPUT";
+
+/** Thrown for every failure that comes from git or from reading its output. */
+export class GitHistoryError extends Error {
+  readonly code: GitHistoryErrorCode;
+
+  constructor(code: GitHistoryErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "GitHistoryError";
+    this.code = code;
+  }
+}
 
 /**
  * Runs git and feeds stdout to `onChunk`. Returning `STOP` kills git and ends
@@ -92,6 +113,7 @@ export async function gitText(cwd: string, args: readonly string[]): Promise<str
 /**
  * Splits stdout on NUL bytes before decoding, so a multi-byte character cut
  * across two chunks is never broken. Returning `STOP` from `onToken` stops git.
+ * @see https://git-scm.com/docs/git-log#Documentation/git-log.txt--z
  */
 export async function forEachNulToken(
   cwd: string,

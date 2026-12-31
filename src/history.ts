@@ -1,5 +1,8 @@
-import { GitHistoryError } from "./errors.js";
-import { forEachNulToken, STOP, type Visit } from "./git.js";
+/**
+ * Parses `git log --name-status -z` and records the newest commit for every
+ * tracked path. See https://git-scm.com/docs/git-log for the flags below.
+ */
+import { forEachNulToken, GitHistoryError, STOP, type Visit } from "./git.js";
 
 /** The newest commit that touched a file. */
 export interface StoredUpdate {

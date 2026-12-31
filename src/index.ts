@@ -1,10 +1,13 @@
+/**
+ * Public API. Resolves the repository once per instance, lists the files at
+ * HEAD once, and reads history lazily on the first lookup.
+ */
 import { realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { GitHistoryError } from "./errors.js";
-import { forEachNulToken, gitText } from "./git.js";
+import { forEachNulToken, GitHistoryError, gitText } from "./git.js";
 import { readHistory, type StoredUpdate } from "./history.js";
 
-export { GitHistoryError, type GitHistoryErrorCode } from "./errors.js";
+export { GitHistoryError, type GitHistoryErrorCode } from "./git.js";
 
 export interface GitHistoryOptions {
   /** Directory inside the repository. Defaults to `process.cwd()`. */
@@ -13,10 +16,15 @@ export interface GitHistoryOptions {
   readonly allowShallow?: boolean;
 }
 
+/** The newest commit that touched a file. */
 export interface LastUpdatedInfo {
+  /** Author date of the commit. */
   readonly date: Date;
+  /** The same moment in milliseconds since epoch. */
   readonly timestamp: number;
+  /** Author name as recorded in the commit, without `.mailmap`. */
   readonly author: string;
+  /** Full commit hash (40 SHA-1 or 64 SHA-256 hex digits). */
   readonly hash: string;
 }
 
