@@ -26,20 +26,25 @@
     "build": "vp pack",
     "dev": "vp pack --watch",
     "test": "vp test",
+    "coverage": "vp test --coverage",
     "check": "vp check",
     "prepublishOnly": "vp run build",
     "prepare": "vp config"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
+    "@vitest/coverage-v8": "5.1.0",
     "typescript": "^7.0.2",
     "vite-plus": "catalog:"
   },
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
-      "version": "12.16.1",
+      "version": "11.29.2",
       "onFail": "download"
     }
+  },
+  "engines": {
+    "node": ">=24"
   }
 }
