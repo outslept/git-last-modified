@@ -1,68 +1,15 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdirSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "vite-plus/test";
-import { createGitHistory, GitHistoryError } from "../src/index.js";
-
-const T1 = "2026-01-01T00:00:00Z";
-const T2 = "2026-02-01T00:00:00Z";
-const T3 = "2026-03-01T00:00:00Z";
-const T4 = "2026-04-01T00:00:00Z";
-
-interface Repo {
-  readonly dir: string;
-  git(args: readonly string[], date?: string): string;
-  write(path: string, content: string): void;
-  commitAll(message: string, date: string): string;
-}
-
-function makeRepo(dir: string): Repo {
-  const git = (args: readonly string[], date?: string): string =>
-    execFileSync("git", [...args], {
-      cwd: dir,
-      encoding: "utf8",
-      stdio: "pipe",
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "Ann",
-        GIT_AUTHOR_EMAIL: "ann@example.com",
-        GIT_COMMITTER_NAME: "Ann",
-        GIT_COMMITTER_EMAIL: "ann@example.com",
-        ...(date === undefined ? {} : { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }),
-      },
-    });
-
-  return {
-    dir,
-    git,
-    write(path, content) {
-      const target = join(dir, path);
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, content);
-    },
-    commitAll(message, date) {
-      git(["add", "-A"]);
-      git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", message], date);
-      return git(["rev-parse", "HEAD"]).trim();
-    },
-  };
-}
-
-async function withRepo(
-  run: (repo: Repo) => Promise<void>,
-  { init = true }: { init?: boolean } = {},
-): Promise<void> {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "git-history-")));
-  try {
-    const repo = makeRepo(dir);
-    if (init) repo.git(["init", "-q"]);
-    await run(repo);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
+import {
+  createGitHistory,
+  getLastModified,
+  getLastModifiedMap,
+  GitHistoryError,
+} from "../src/index.js";
+import { EMAIL, NAME, T1, T2, T3, T4 } from "./constants.js";
+import { makeRepo, removeDir, withRepo } from "./utils.js";
 
 test("returns the newest commit for every file", async () => {
   await withRepo(async (repo) => {
@@ -75,18 +22,66 @@ test("returns the newest commit for every file", async () => {
 
     const history = createGitHistory({ cwd: repo.dir });
 
-    expect(await history.get("a.txt")).toMatchObject({
+    const [a, b, cyrillic] = await Promise.all([
+      history.get("a.txt"),
+      history.get("dir/b c.txt"),
+      history.get("файл.txt"),
+    ]);
+    expect(a).toMatchObject({
       hash: second,
       timestamp: Date.parse(T2),
-      author: "Ann",
+      author: NAME,
     });
-    expect(await history.get("dir/b c.txt")).toMatchObject({ hash: first });
-    expect(await history.get("файл.txt")).toMatchObject({ hash: first });
-    expect((await history.get("a.txt"))?.date).toEqual(new Date(T2));
+    expect(a?.date).toEqual(new Date(T2));
+    expect(b).toMatchObject({ hash: first });
+    expect(cyrillic).toMatchObject({ hash: first });
 
     const all = await history.getAll();
     expect([...all.keys()].sort()).toEqual(["a.txt", "dir/b c.txt", "файл.txt"]);
-    expect(await history.getLastUpdatedInfo("a.txt")).toEqual(await history.get("a.txt"));
+    expect(await history.getLastUpdatedInfo("a.txt")).toEqual(a);
+  });
+});
+
+test("one-shot helpers return the same data", async () => {
+  await withRepo(async (repo) => {
+    repo.write("a.txt", "1");
+    repo.write("b.txt", "1");
+    const first = repo.commitAll("first", T1);
+    repo.write("a.txt", "2");
+    const second = repo.commitAll("second", T2);
+
+    const single = await getLastModified("a.txt", { cwd: repo.dir });
+    expect(single).toMatchObject({ hash: second, timestamp: Date.parse(T2), author: NAME });
+    expect(single?.date).toEqual(new Date(T2));
+    expect(await getLastModified("missing.txt", { cwd: repo.dir })).toBeNull();
+
+    const all = await getLastModifiedMap({ cwd: repo.dir });
+    expect([...all.keys()].sort()).toEqual(["a.txt", "b.txt"]);
+    expect(all.get("b.txt")).toMatchObject({ hash: first, timestamp: Date.parse(T1) });
+  });
+});
+
+test("uses the author date, not the commit date", async () => {
+  await withRepo(async (repo) => {
+    repo.write("a.txt", "1");
+    repo.commitAll("dated", T1, { committerDate: T2 });
+
+    const info = await createGitHistory({ cwd: repo.dir }).get("a.txt");
+    expect(info?.timestamp).toBe(Date.parse(T1));
+    expect(info?.date).toEqual(new Date(T1));
+  });
+});
+
+test("handles commits with no file changes", async () => {
+  await withRepo(async (repo) => {
+    repo.write("a.txt", "1");
+    repo.commitAll("first", T1);
+    repo.emptyCommit("empty", T2);
+    repo.write("a.txt", "2");
+    const second = repo.commitAll("second", T3);
+
+    const info = await createGitHistory({ cwd: repo.dir }).get("a.txt");
+    expect(info).toMatchObject({ hash: second, timestamp: Date.parse(T3) });
   });
 });
 
@@ -105,10 +100,10 @@ test("does not credit a merge with changes the first parent already had", async 
     repo.write("a.txt", "2");
     const mainCommit = repo.commitAll("main", T3);
 
-    repo.git(
-      ["-c", "commit.gpgsign=false", "merge", "--no-ff", "-q", "-m", "merge", "feature"],
-      T4,
-    );
+    repo.git(["-c", "commit.gpgsign=false", "merge", "--no-ff", "-q", "-m", "merge", "feature"], {
+      authorDate: T4,
+      committerDate: T4,
+    });
     const merge = repo.git(["rev-parse", "HEAD"]).trim();
 
     const history = createGitHistory({ cwd: repo.dir });
@@ -117,6 +112,24 @@ test("does not credit a merge with changes the first parent already had", async 
     expect(await history.get("a.txt")).toMatchObject({ hash: mainCommit });
     // b.txt arrived through the merge.
     expect(await history.get("b.txt")).toMatchObject({ hash: merge });
+  });
+});
+
+test("treats a rename as an addition", async () => {
+  await withRepo(async (repo) => {
+    repo.write("old.txt", "1");
+    repo.commitAll("add", T1);
+    repo.git(["mv", "old.txt", "new.txt"]);
+    const renamed = repo.commitAll("rename", T2);
+
+    const history = createGitHistory({ cwd: repo.dir });
+
+    expect(await history.get("old.txt")).toBeNull();
+    expect(await history.get("new.txt")).toMatchObject({
+      hash: renamed,
+      timestamp: Date.parse(T2),
+    });
+    expect([...(await history.getAll()).keys()]).toEqual(["new.txt"]);
   });
 });
 
@@ -135,6 +148,39 @@ test("only looks at files in the HEAD tree", async () => {
     expect(await history.get("untracked.txt")).toBeNull();
     expect(await history.get("missing.txt")).toBeNull();
     expect([...(await history.getAll()).keys()]).toEqual(["a.txt"]);
+  });
+});
+
+test("resolves paths from a subdirectory and reports root-relative keys", async () => {
+  await withRepo(async (repo) => {
+    repo.write("src/a.txt", "1");
+    repo.commitAll("first", T1);
+    repo.write("src/a.txt", "2");
+    const second = repo.commitAll("second", T2);
+    repo.write("root.txt", "1");
+    const root = repo.commitAll("root", T3);
+
+    const history = createGitHistory({ cwd: join(repo.dir, "src") });
+
+    expect(await history.get("a.txt")).toMatchObject({ hash: second });
+    expect(await history.get("root.txt")).toBeNull();
+    expect(await history.get("../root.txt")).toMatchObject({ hash: root });
+    const all = await history.getAll();
+    expect([...all.keys()].sort()).toEqual(["root.txt", "src/a.txt"]);
+    expect(all.get("src/a.txt")).toMatchObject({ hash: second });
+    expect(all.get("root.txt")).toMatchObject({ hash: root });
+  });
+});
+
+test("reports the recorded author name even with a mailmap", async () => {
+  await withRepo(async (repo) => {
+    repo.write("a.txt", "1");
+    const commit = repo.commitAll("first", T1);
+    repo.write(".mailmap", `Mapped <${EMAIL}>\n`);
+    repo.git(["config", "log.mailmap", "true"]);
+
+    const info = await createGitHistory({ cwd: repo.dir }).get("a.txt");
+    expect(info).toMatchObject({ hash: commit, author: NAME });
   });
 });
 
@@ -160,7 +206,7 @@ test("finds files through a symlinked working directory", async (t) => {
       const history = createGitHistory({ cwd: link });
       expect(await history.get("a.txt")).toMatchObject({ hash: commit });
     } finally {
-      rmSync(link, { force: true });
+      removeDir(link);
     }
   });
 });
@@ -182,7 +228,7 @@ test("rejects shallow clones unless allowed", async () => {
       const allowed = createGitHistory({ cwd: clone, allowShallow: true });
       expect(await allowed.get("a.txt")).toMatchObject({ hash: second });
     } finally {
-      rmSync(clone, { recursive: true, force: true });
+      removeDir(clone);
     }
   });
 });
@@ -191,18 +237,34 @@ test("reports git failures and a missing directory with typed errors", async () 
   await withRepo(
     async (repo) => {
       const previous = process.env["GIT_CEILING_DIRECTORIES"];
-      process.env["GIT_CEILING_DIRECTORIES"] = dirname(repo.dir);
+      process.env["GIT_CEILING_DIRECTORIES"] = join(repo.dir, "..");
       try {
-        const outside = createGitHistory({ cwd: repo.dir }).get("a.txt");
-        await expect(outside).rejects.toBeInstanceOf(GitHistoryError);
-        await expect(outside).rejects.toMatchObject({ code: "GIT_FAILED" });
+        let caught: unknown;
+        try {
+          await createGitHistory({ cwd: repo.dir }).get("a.txt");
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(GitHistoryError);
+        const gitError = caught as GitHistoryError;
+        expect(gitError.name).toBe("GitHistoryError");
+        expect(gitError.code).toBe("GIT_FAILED");
+        expect(gitError.message).toContain("exit code 128");
       } finally {
         if (previous === undefined) delete process.env["GIT_CEILING_DIRECTORIES"];
         else process.env["GIT_CEILING_DIRECTORIES"] = previous;
       }
 
-      const missing = createGitHistory({ cwd: join(repo.dir, "nope") }).get("a.txt");
-      await expect(missing).rejects.toMatchObject({ code: "SPAWN_FAILED" });
+      let missing: unknown;
+      try {
+        await createGitHistory({ cwd: join(repo.dir, "nope") }).get("a.txt");
+      } catch (error) {
+        missing = error;
+      }
+      expect(missing).toBeInstanceOf(GitHistoryError);
+      const spawnError = missing as GitHistoryError;
+      expect(spawnError.code).toBe("SPAWN_FAILED");
+      expect(spawnError.cause).toBeInstanceOf(Error);
     },
     { init: false },
   );
@@ -212,4 +274,22 @@ test("rejects invalid file paths", async () => {
   const history = createGitHistory();
   await expect(history.get("")).rejects.toBeInstanceOf(TypeError);
   await expect(history.get("a\0b")).rejects.toBeInstanceOf(TypeError);
+  const getAny = (value: unknown): Promise<unknown> => history.get(value as string);
+  await expect(getAny(42)).rejects.toBeInstanceOf(TypeError);
+});
+
+test("does not cache a failed repository lookup", async () => {
+  await withRepo(async (repo) => {
+    const laterDir = join(repo.dir, "later");
+    const history = createGitHistory({ cwd: laterDir });
+    await expect(history.get("a.txt")).rejects.toMatchObject({ code: "SPAWN_FAILED" });
+
+    mkdirSync(laterDir);
+    const later = makeRepo(laterDir);
+    later.git(["init", "-q"]);
+    later.write("a.txt", "1");
+    const commit = later.commitAll("first", T1);
+
+    expect(await history.get("a.txt")).toMatchObject({ hash: commit });
+  });
 });
